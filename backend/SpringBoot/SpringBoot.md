@@ -4,6 +4,12 @@
 
 Spring Boot 应用结构、依赖注入、配置与 Web 开发。
 
+## 问题目录
+
+- [[backend/SpringBoot/SpringBoot#一个 GET /api/events/search?keyword=java 请求发到 Spring Boot 后，依次经过哪些组件和层次，最后怎么变成 JSON 返回的？|一个 GET /api/events/search?keyword=java 请求发到 Spring Boot 后，依次经过哪些组件和层次，最后怎么变成 JSON 返回的？]]
+
+---
+
 # Spring Boot 入门：MVC、Bean、IoC / DI 与构造器注入
 
 ## 一、核心概念映射（Python / 工程视角）
@@ -65,4 +71,57 @@ Spring Boot 应用结构、依赖注入、配置与 Web 开发。
 3. **`@Service` 的作用**：语义上标明业务逻辑层；框架层面让 Spring 扫描并托管为单例 Bean（无论该 Service 是否有其他下层依赖，容器都会按依赖顺序自动装配）。
 4. **`EventService` 由谁创建**：由 Spring IoC 容器（`ApplicationContext`）在启动时通过反射创建并托管，再通过 DI 注入给 `EventController`（避免笼统表述为“注入到 JVM 创建”）。
 5. **Controller 与 Service 为什么要分层**：职责清晰（Controller 管 HTTP 协议与路由，Service 管业务逻辑与编排）、隔离数据层变化（Day 5 换 MyBatis + MySQL 时 Controller 无需改动）、便于多 Controller 复用、利于独立单元测试及后续在 Service 层统一加事务控制（`@Transactional`）。
+
+---
+
+## 一个 GET /api/events/search?keyword=java 请求发到 Spring Boot 后，依次经过哪些组件和层次，最后怎么变成 JSON 返回的？
+
+### 初步理解
+
+原始口述梳理的要点如下：
+
+> Spring Boot 和 MyBatis 首先通过 `DispatcherServlet` 把标注了 `@Mapper`、`@Service` 和 `@RestController` 的类作为 Bean，按依赖顺序实例化并存入单例池；收到 API 请求后，Spring Boot 按注解把请求派发给对应实例的方法，输入的 JSON 对象会被反序列化成 `record` 或其他对象，再交给 Controller 所调用的 Service 实例使用。
+
+这段理解已经准确抓住了后端运行的两个基本阶段（启动期按依赖顺序实例化 Bean 放入单例池、请求期按注解路由派发给 Controller 并交由 Service 处理），但存在两处关键混淆，且尚未展开后半程的数据查询与 JSON 响应返回。
+
+### 关键纠偏（参考说明）
+
+#### 1. 启动装配由 IoC 容器（`ApplicationContext`）负责，而非 `DispatcherServlet`
+
+| 阶段 | 核心负责组件 | 实际完成的工作 |
+| --- | --- | --- |
+| 应用启动期 | **Spring IoC 容器（`ApplicationContext`）** | 扫描 `@RestController`、`@Service`，并配合 [[backend/MyBatis/MyBatis|MyBatis]] 为 `@Mapper` 接口生成 JDK 动态代理实现类；按依赖拓扑顺序（`Mapper` → `Service` → `Controller`）实例化 Bean 并存入单例池 |
+| 请求处理期 | **Spring MVC 前端控制器（`DispatcherServlet`）** | 接收进入应用的 HTTP 请求，查询路由映射（`HandlerMapping`），将请求派发给容器中已创建好的对应 Controller Bean 和目标方法 |
+
+简言之：**管对象创建与依赖注入的是 `ApplicationContext`，管 HTTP 请求路由与派发的是 `DispatcherServlet`。**
+
+#### 2. `GET` 查询参数绑定与 `POST / PATCH` JSON 反序列化是两条不同路径
+
+- **`GET /api/events/search?keyword=java`**：没有 JSON 请求体，参数位于 URL 查询字符串中。Spring MVC 看到方法参数上的 `@RequestParam` 后，会直接从查询串提取 `keyword="java"` 并绑定为 `String keyword`。
+- **`POST / PATCH` 带请求体的接口**：请求体为 JSON 文本且参数标注了 `@RequestBody` 时，才会由消息转换器（`HttpMessageConverter`，默认底层实现为 Jackson）把 JSON 反序列化为 `record` 或普通 Java DTO 对象（若同时标注了 `@Valid`，会在进入 Controller 方法前触发参数校验）。
+
+### 完整执行链路（参考说明）
+
+结合 ReserveFlow 中的 `EventController` → `EventService` → `EventMapper` 链路，请求从进入到返回依次经过以下 5 个环节：
+
+```text
+HTTP GET /api/events/search?keyword=java
+  ↓
+1. 内嵌 Tomcat → DispatcherServlet → HandlerMapping（匹配到 EventController 的 @GetMapping("/search")）
+  ↓
+2. 参数解析：@RequestParam 从 URL 查询串提取 keyword="java" 绑定给方法参数
+  ↓
+3. EventController → EventService（业务校验：判空/空白抛 400，执行 trim()）
+  ↓
+4. EventService → EventMapper（MyBatis JDK 动态代理对象）→ JDBC 预编译 SQL → MySQL
+  ↓
+5. MySQL 结果行映射为 List<Event> → 原路返回 Controller → @RestController 触发 Jackson 序列化为 JSON 响应
+```
+
+1. **请求接入与路由匹配**：内嵌 Web 容器（Tomcat）接收 HTTP 请求并交给 `DispatcherServlet`，后者借助 `HandlerMapping` 找到匹配 `GET /api/events/search` 的 `EventController` Bean 及其方法。
+2. **查询参数绑定**：Spring MVC 解析 URL 查询参数 `?keyword=java`，按 `@RequestParam` 将字符串 `"java"` 绑定为方法入参。
+3. **控制层调用业务层**：`EventController` 不直接处理业务规则，而是调用启动期经构造器注入的 `EventService` 单例 Bean；`EventService` 完成业务校验（如检查 `keyword` 为 `null` 或空白时抛出 `400 Bad Request`，并对关键字执行 `trim()`）。
+4. **业务层经代理访问数据库**：`EventService` 调用 `EventMapper` 接口方法；运行时实际执行的是 MyBatis 通过 JDK 动态代理生成的代理实现类（如 `jdk.proxy2.$Proxy...`）。代理拦截方法调用后读取对应 SQL（如 `where title like concat('%', #{keyword}, '%')`），以预编译参数绑定 `#{keyword}` 发给 MySQL 执行，并将查询结果行映射回 `List<Event>`。
+5. **序列化为 JSON 返回客户端**：`List<Event>` 沿 `EventMapper` → `EventService` → `EventController` 返回；由于类上标注了 `@RestController`（等价于 `@Controller` + `@ResponseBody`），Spring MVC 调用 Jackson（`HttpMessageConverter`）将 `List<Event>` 序列化为 JSON 文本写入 HTTP 响应体，最终由 Tomcat 返回给客户端。
+
 
