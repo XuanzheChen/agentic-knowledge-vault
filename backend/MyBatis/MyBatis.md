@@ -9,6 +9,7 @@ Java 持久层映射、Mapper、动态 SQL 与数据库访问。
 - [[backend/MyBatis/MyBatis#为什么 @Mapper 只定义了接口没有写实现类，就能被注入到 Service 并执行 SQL？|为什么 @Mapper 只定义了接口没有写实现类，就能被注入到 Service 并执行 SQL？]]
 - [[backend/MyBatis/MyBatis#MyBatis 中预编译占位符与字符串拼接传参有什么区别？分别适用于什么场景？|MyBatis 中预编译占位符与字符串拼接传参有什么区别？分别适用于什么场景？]]
 - [[backend/MyBatis/MyBatis#什么时候用 MyBatis XML 而不是注解？动态 SQL 如何配合实现多条件分页查询？|什么时候用 MyBatis XML 而不是注解？动态 SQL 如何配合实现多条件分页查询？]]
+- [[backend/MyBatis/MyBatis#MyBatis XML 中什么情况下需要显式编写 resultMap？映射 Java record 时为什么推荐用 constructor？|MyBatis XML 中什么情况下需要显式编写 resultMap？映射 Java record 时为什么推荐用 constructor？]]
 
 ---
 
@@ -99,3 +100,47 @@ MyBatis 提供 `#{}` 和 `${}` 两种传参语法，两者的核心区别在于*
 - **先查总数再短路**：Service 层先执行 `countByCondition`，如果 `total == 0` 直接返回空页（`items = []`、`totalPages = 0`），省去第二次 `findPage` 查询。
 - **分页偏移与总页数**：`offset = (page - 1) * size`；总页数使用纯整数向上取整（如 `total > 0 ? (int) ((total - 1) / size + 1) : 0`），避免浮点精度误差与 `total + size - 1` 的溢出风险。
 - **SQL 日志验证**：开发期在 `application.properties` 中配置 `logging.level.com.reserveflow.mapper=DEBUG`，可在控制台直接看到动态生成的预编译 SQL（`Preparing:`）与绑定参数（`Parameters:`），便于确认 `<where>` 和 `<if>` 是否按预期生效。
+
+---
+
+## MyBatis XML 中什么情况下需要显式编写 resultMap？映射 Java record 时为什么推荐用 constructor？
+
+在 MyBatis XML 中，单表查询常见写法是直接指定 `resultType`，但在某些结果集映射场景下（尤其是映射到 Java `record` 或复杂关联结果时），显式声明 `<resultMap>` 更安全可控。
+
+### 1. `resultType` 与 `<resultMap>` 的工作机制差异
+
+- **普通实体类 + `resultType`**：普通 Java 类（如 `EventSession`）通常具备**无参构造器**和 **`setter` 方法**。MyBatis 执行查询后，先通过无参构造器创建实例，再依据结果集列名（配合 `map-underscore-to-camel-case=true` 自动将下划线转为驼峰）逐个调用对应的 `setter` 赋值。这种方式**不依赖 `SELECT` 列的排列顺序**。
+- **Java `record` 的限制**：Java `record`（如 `EventSessionDetailResponse`）是不可变类型，**没有无参构造器，也没有 `setter`**，只提供按组件声明顺序接收全部字段的全参构造器。如果直接写 `resultType`，MyBatis 只能依赖构造器自动映射去匹配列与参数位置——一旦 SQL 中列的顺序发生调整，或相邻字段类型相同（例如多个 `String` 列），轻则运行时映射报错，重则出现字段值填反的隐蔽错误。
+
+### 2. 用 `<resultMap>` + `<constructor>` 精准绑定
+
+通过显式声明 `<resultMap>` 并在其中使用 `<constructor>`（`<idArg>` 标明主键列，`<arg>` 标明普通列），可以按**列名 + 显式 `javaType`** 精确绑定到 `record` 的全参构造器，既不受列顺序变动干扰，也能在配置期明确类型契约：
+
+```xml
+<resultMap id="sessionDetailResultMap" type="com.reserveflow.dto.EventSessionDetailResponse">
+    <constructor>
+        <idArg column="id" javaType="java.lang.Long"/>
+        <arg column="event_id" javaType="java.lang.Long"/>
+        <arg column="session_name" javaType="java.lang.String"/>
+        <!-- 其余字段略 -->
+        <arg column="event_title" javaType="java.lang.String"/>
+        <arg column="event_status" javaType="java.lang.String"/>
+    </constructor>
+</resultMap>
+
+<select id="findDetailById" resultMap="sessionDetailResultMap">
+    select es.id, es.event_id, es.session_name, ...,
+           e.title as event_title, e.status as event_status
+    from event_sessions as es
+    inner join events as e on es.event_id = e.id
+    where es.id = #{id}
+</select>
+```
+
+> **工程取舍**：如果查询返回的是带无参构造器和 `setter` 的普通 DTO 类，且 SQL 别名与驼峰属性名完全对应，直接用 `resultType` 更简洁；如果返回不可变的 Java `record`，推荐配合 `<resultMap>` + `<constructor>` 使用。
+
+### 3. 除 Java `record` 外，哪些场景也需要 `<resultMap>`？
+
+- **列名与属性名无法靠驼峰规则自动对齐**，且不想在每条 SQL 中重复写大量 `AS` 别名时。
+- **嵌套对象与一对多集合映射**：多表 `JOIN` 查询需要将结果装配为嵌套对象（`<association>`）或一对多子列表（`<collection>`）时，必须通过 `<resultMap>` 描述层级关系。
+- **需要指定自定义 `TypeHandler`**：例如枚举、JSON 字段等需要特殊类型转换时。
