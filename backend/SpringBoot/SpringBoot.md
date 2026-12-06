@@ -40,7 +40,7 @@ Spring Boot 应用结构、依赖注入、配置与 Web 开发。
 4. **构造器装配**：创建 `HelloController` / `EventController` 时，容器发现其唯一构造器需要对应的 Service 参数（Spring 4.3+ 单构造器可省略 `@Autowired`），从单例池按类型取出 Bean 自动注入，并将接口路径注册进路由表（`HandlerMapping`）。
 5. **运行期复用**：内嵌 Tomcat 监听 `8080` 端口；收到 HTTP 请求后，`DispatcherServlet` 查路由表直接复用启动期已建好的单例 Controller 与 Service，内置 Jackson 自动将返回对象序列化为 JSON。
 
-> **易混表述注意**：像 `EventService` 这类 Bean，是由 **Spring IoC 容器（`ApplicationContext`）** 在启动期通过反射创建并托管，再通过 DI 注入给 `EventController` 的；表述时应避免笼统说成“注入到 JVM 创建”。
+> **易混表述注意**：像 `EventService` 这类 Bean，是由 **Spring IoC 容器（`ApplicationContext`）** 在**启动期**通过反射创建并托管，并在装配 `EventController` 时就通过构造器完成 DI 注入（而不是在运行期“调用方法时才注入”，也不是由负责 HTTP 路由的 `DispatcherServlet` 扫描创建）；表述时也应避免笼统说成“注入到 JVM 创建”。
 
 ---
 
@@ -143,7 +143,7 @@ HTTP GET /api/events/search?keyword=java
 ```
 
 1. **请求接入与路由匹配**：内嵌 Web 容器（Tomcat）接收 HTTP 请求并交给 `DispatcherServlet`，后者借助 `HandlerMapping` 找到匹配 `GET /api/events/search` 的 `EventController` Bean 及其方法。
-2. **查询参数绑定**：Spring MVC 解析 URL 查询参数 `?keyword=java`，按 `@RequestParam` 将字符串 `"java"` 绑定为方法入参。
+2. **查询参数绑定**：`HandlerAdapter` 负责调用目标方法并解析 URL 查询参数 `?keyword=java`，按 `@RequestParam` 将字符串 `"java"` 绑定为方法入参。
 3. **控制层调用业务层**：`EventController` 不直接处理业务规则，而是调用启动期经构造器注入的 `EventService` 单例 Bean；`EventService` 完成业务校验（如检查 `keyword` 为 `null` 或空白时抛出 `400 Bad Request`，并对关键字执行 `trim()`）。
 4. **业务层经代理访问数据库**：`EventService` 调用 `EventMapper` 接口方法；运行时实际执行的是 MyBatis 通过 JDK 动态代理生成的代理实现类（如 `jdk.proxy2.$Proxy...`）。代理拦截方法调用后读取对应 SQL（如 `where title like concat('%', #{keyword}, '%')`），以预编译参数绑定 `#{keyword}` 发给 MySQL 执行，并将查询结果行映射回 `List<Event>`。
 5. **序列化为 JSON 返回客户端**：`List<Event>` 沿 `EventMapper` → `EventService` → `EventController` 返回；由于类上标注了 `@RestController`（等价于 `@Controller` + `@ResponseBody`），Spring MVC 调用 Jackson（`HttpMessageConverter`）将 `List<Event>` 序列化为 JSON 文本写入 HTTP 响应体，最终由 Tomcat 返回给客户端。
@@ -207,6 +207,7 @@ Java 异常体系中，`Exception` 分为直接继承 `Exception` 的**受检异
 - **异常继承结构**：定义抽象基类 `BusinessException extends RuntimeException`（携带稳定业务错误码 `code` 与描述 `message`），下设语义子类（如 `BadRequestException`、`ResourceNotFoundException`、`ConflictException`），Service 层只负责抛出对应业务异常。
 - **全局异常处理器**：在 Web 层编写标注 `@RestControllerAdvice` 的 `GlobalExceptionHandler`，用 `@ExceptionHandler` 将业务异常与常见 Spring MVC 框架异常统一映射为 HTTP 状态码与统一的 `ErrorResponse` JSON（包含 `code`、`message`、`path`、`timestamp`，以及仅在校验失败时通过 `@JsonInclude(NON_EMPTY)` 输出的 `fieldErrors`）。
 - **500 兜底与安全边界**：对未预期的 `Exception` 统一返回 `500 Internal Server Error` 及通用文案 `"Internal server error"`，完整异常堆栈仅通过服务端日志记录，避免向客户端泄露数据库结构或内部实现细节。
+- **底层拦截链路**：Service 抛出业务异常后沿调用栈冒泡回到 `DispatcherServlet`，由 `HandlerExceptionResolver`（核心实现为 `ExceptionHandlerExceptionResolver`）捕获并匹配 `@RestControllerAdvice` 中对应的 `@ExceptionHandler` 方法，将返回的 `ResponseEntity<ErrorResponse>` 交由 Jackson 序列化为 JSON 响应，因此不会落入默认的 `500` 错误处理。
 
 ### 3. 工程细节：汇总 `@Valid` 字段错误时为何使用 `LinkedHashMap` 与 `Map.merge`
 
