@@ -10,6 +10,7 @@ Java 持久层映射、Mapper、动态 SQL 与数据库访问。
 - [[backend/MyBatis/MyBatis#MyBatis 中预编译占位符与字符串拼接传参有什么区别？分别适用于什么场景？|MyBatis 中预编译占位符与字符串拼接传参有什么区别？分别适用于什么场景？]]
 - [[backend/MyBatis/MyBatis#什么时候用 MyBatis XML 而不是注解？动态 SQL 如何配合实现多条件分页查询？|什么时候用 MyBatis XML 而不是注解？动态 SQL 如何配合实现多条件分页查询？]]
 - [[backend/MyBatis/MyBatis#MyBatis XML 中什么情况下需要显式编写 resultMap？映射 Java record 时为什么推荐用 constructor？|MyBatis XML 中什么情况下需要显式编写 resultMap？映射 Java record 时为什么推荐用 constructor？]]
+- [[backend/MyBatis/MyBatis#MyBatis XML 中 set 动态更新如何工作，与全字段 UPDATE 有什么区别？|MyBatis XML 中 set 动态更新如何工作，与全字段 UPDATE 有什么区别？]]
 
 ---
 
@@ -144,3 +145,58 @@ MyBatis 提供 `#{}` 和 `${}` 两种传参语法，两者的核心区别在于*
 - **列名与属性名无法靠驼峰规则自动对齐**，且不想在每条 SQL 中重复写大量 `AS` 别名时。
 - **嵌套对象与一对多集合映射**：多表 `JOIN` 查询需要将结果装配为嵌套对象（`<association>`）或一对多子列表（`<collection>`）时，必须通过 `<resultMap>` 描述层级关系。
 - **需要指定自定义 `TypeHandler`**：例如枚举、JSON 字段等需要特殊类型转换时。
+
+---
+
+## MyBatis XML 中 set 动态更新如何工作，与全字段 UPDATE 有什么区别？
+
+在实现 `PATCH` 局部更新接口时，客户端通常只传需要修改的少数几个字段，未传字段在请求对象中为 `null`。MyBatis XML 提供的 `<set>` 标签与 `<if>` 配合，专门用于生成只更新非空字段的动态 `UPDATE` 语句。
+
+### 1. `<set>` + `<if>` 的核心机制
+
+以 `EventSessionMapper.xml` 中的 `updateSelective` 为例：
+
+```xml
+<update id="updateSelective">
+    update event_sessions
+    <set>
+        <if test="sessionName != null">
+            session_name = #{sessionName},
+        </if>
+        <if test="location != null">
+            location = #{location},
+        </if>
+        <if test="capacity != null">
+            capacity = #{capacity},
+        </if>
+        <if test="remaining != null">
+            remaining = #{remaining},
+        </if>
+        updated_at = #{updatedAt}
+    </set>
+    where id = #{id}
+      and status = #{expectedStatus}
+</update>
+```
+
+`<set>` 标签会完成两件事：
+1. 在内部至少有一个赋值项时，自动在最前面补上 `SET` 关键字；
+2. **自动剔除最后一个赋值项末尾多余的逗号 `,`**，避免因为动态省略后续 `<if>` 分支而产生 `SET session_name = ? WHERE ...` 之前的非法悬空逗号。
+
+> **容易忽略的语法细节**：中间字段的逗号仍必须保留。例如只传入 `sessionName` 且末尾固定包含 `updated_at = #{updatedAt}` 时，实际生成的预编译 SQL 是：
+> ```sql
+> update event_sessions
+> set session_name = ?, updated_at = ?
+> where id = ? and status = ?
+> ```
+> 注意两点：第一，MyBatis 的 `#{}` 会编译为 JDBC 预编译占位符 `?`，不会直接把字符串字面量拼进 SQL（参见 [[backend/MyBatis/MyBatis#MyBatis 中预编译占位符与字符串拼接传参有什么区别？分别适用于什么场景？|预编译占位符与字符串拼接的区别]]）；第二，`updated_at` 建议由 Java 应用层传入 `LocalDateTime`，而不是在 SQL 中写死数据库函数 `NOW()`，既能避免应用与数据库时区偏差，也便于单元测试稳定校验。
+
+### 2. 动态 `<set>` 更新与全字段 `UPDATE` 的对比
+
+| 对比维度 | 动态 `<set>` 选择性更新 | 先读后合并的全字段 `UPDATE` |
+| --- | --- | --- |
+| **SQL 改动范围** | 仅向数据库写入本次非空变更列（外加 `updated_at`） | 无论改动几个字段，都将整行可写列重新覆盖一遍 |
+| **并发覆盖面** | 较小，未传入的字段不会被旧快照覆盖（仍需配合 `WHERE` 条件守卫） | 较大，若两个请求并发修改不同字段，后写请求容易用旧值覆盖先写结果 |
+| **适用场景** | 字段较多、不同状态允许修改不同子集的局部更新接口 | 字段极少、逻辑简单的实体更新 |
+
+在 `WHERE` 子句中附加 `and status = #{expectedStatus}`，是为了防止应用层先读状态再落库之间的并发状态变更（详见 [[backend/MySQL/MySQL#为什么业务层已经校验了状态和条件，写库时还要在 UPDATE 的 WHERE 子句中做条件更新？|条件更新与 TOCTOU 防护]]）。
